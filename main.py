@@ -673,7 +673,7 @@ def render_pfc_summary(items, targets=None):
 
 
 # Gemini AIによる画像解析関数
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = "gemini-4-hydrogen"
 
 
 def is_temporary_gemini_error(e: Exception) -> bool:
