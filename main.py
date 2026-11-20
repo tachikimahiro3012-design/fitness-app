@@ -171,7 +171,12 @@ supabase = init_supabase()
 
 @st.cache_resource
 def get_gemini_client(api_key: str):
-    return genai.Client(api_key=api_key)
+    # 応答が返ってこない場合に延々と待たないよう、通信のタイムアウトを設定する(新しいSDKのみ。無ければ設定なし)
+    try:
+        from google.genai import types as _gtypes
+        return genai.Client(api_key=api_key, http_options=_gtypes.HttpOptions(timeout=30000))
+    except Exception:
+        return genai.Client(api_key=api_key)
 
 
 # --------------------------------------------------
@@ -672,36 +677,127 @@ def render_pfc_summary(items, targets=None):
         st.caption(f"PFC未入力の記録が{missing}件あります（合計には含まれません）。")
 
 
-# Gemini AIによる画像解析関数
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Gemini AIによる解析
+# カロリー・PFCの推定は、高性能(=重い・混みやすい)モデルでなくても十分な精度が出るため、
+# 軽量で混みにくいモデルを先頭にする。混雑・遅延・上限のときは、待たずに次のモデルへ切り替える。
+GEMINI_TEXT_MODELS = [
+    "gemini-3.5-flash-lite",   # 文章: 最速・混みにくい
+    "gemini-3.6-flash",        # 精度と速度のバランス型
+    "gemini-4-hydrogen",       # 最終手段(新しく人気が高いため混みやすい)
+]
+GEMINI_IMAGE_MODELS = [
+    "gemini-3.6-flash",        # 写真: 画像認識のバランスが良いモデルを先頭に
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+]
+GEMINI_TEXT_TIMEOUT_SEC = 12    # 文章: 1回あたりの待ち時間の上限
+GEMINI_IMAGE_TIMEOUT_SEC = 20   # 写真: 同上
+
+
+def _gemini_error_code(e: Exception):
+    code = getattr(e, "code", None)
+    return code if isinstance(code, int) else None
 
 
 def is_temporary_gemini_error(e: Exception) -> bool:
-    """混雑・一時的な障害(503/504など)かどうか。再試行すれば通る可能性がある"""
-    code = getattr(e, "code", None)
+    """混雑・遅延・一時的な障害かどうか(503/504・タイムアウトなど)"""
+    code = _gemini_error_code(e)
     msg = str(e)
-    return code in (503, 504) or any(k in msg for k in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED"))
+    name = type(e).__name__
+    return (
+        code in (503, 504)
+        or any(k in msg for k in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED"))
+        or "Timeout" in name
+        or "timed out" in msg.lower()
+    )
 
 
-def call_gemini_with_retry(client, contents, max_attempts: int = 3):
-    """一時的なエラー(混雑など)のときだけ、数秒待って自動でやり直す"""
-    for attempt in range(max_attempts):
+def should_try_next_model(e: Exception) -> bool:
+    """このモデルでは無理でも、別のモデルなら通る可能性があるエラーか"""
+    if is_temporary_gemini_error(e):
+        return True
+    code = _gemini_error_code(e)
+    msg = str(e)
+    return code in (404, 429, 500) or any(
+        k in msg for k in ("NOT_FOUND", "RESOURCE_EXHAUSTED", "429", "INTERNAL")
+    )
+
+
+def _build_gemini_config(timeout_sec: int, use_thinking: bool = True):
+    """速度のための設定を作る。SDKが対応していない項目は、自動的に外す。
+    - thinking_level=LOW: 推論(考える時間)を最小限にする。Hydrogenは標準が最大のため特に遅くなる
+    - response_mime_type=JSON: 余計な文章を付けずJSONだけを返させる
+    - http_options.timeout: 1回の待ち時間の上限"""
+    try:
+        from google.genai import types
+    except Exception:
+        return None
+
+    def attempt(with_thinking: bool, with_http: bool):
+        kw = {"response_mime_type": "application/json"}
+        if with_thinking:
+            kw["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+        if with_http:
+            kw["http_options"] = types.HttpOptions(timeout=timeout_sec * 1000)
+        return types.GenerateContentConfig(**kw)
+
+    if use_thinking:
+        combos = [(True, True), (True, False), (False, True), (False, False)]
+    else:
+        combos = [(False, True), (False, False)]
+    for with_thinking, with_http in combos:
         try:
-            return client.models.generate_content(model=GEMINI_MODEL, contents=contents)
-        except Exception as e:
-            if is_temporary_gemini_error(e) and attempt < max_attempts - 1:
-                time.sleep(2 * (attempt + 1))  # 2秒、4秒と間隔をあける
-                continue
-            raise
+            return attempt(with_thinking, with_http)
+        except Exception:
+            continue
+    return None
+
+
+def call_gemini_with_retry(client, contents, models, timeout_sec: int):
+    """モデルを順に試す。混雑・遅延・上限のときは待たずに次のモデルへ。
+    全体の待ち時間が長くなりすぎないよう、上限(timeout_sec × 2.2)を超えたら打ち切る。"""
+    start = time.monotonic()
+    budget = timeout_sec * 2.2
+    last_error = None
+    for i, model in enumerate(models):
+        if i > 0 and time.monotonic() - start > budget:
+            break
+        use_thinking = True
+        for _ in range(2):  # 2回目は「推論設定が拒否された」場合に設定を外してやり直す用
+            try:
+                try:
+                    config = _build_gemini_config(timeout_sec, use_thinking)
+                except Exception:
+                    config = None
+                kwargs = {"model": model, "contents": contents}
+                if config is not None:
+                    kwargs["config"] = config
+                response = client.models.generate_content(**kwargs)
+                print(f"[gemini] {model} OK ({time.monotonic() - start:.1f}s)")
+                return response
+            except Exception as e:
+                last_error = e
+                msg = str(e).lower()
+                if use_thinking and _gemini_error_code(e) == 400 and "thinking" in msg:
+                    use_thinking = False
+                    continue
+                print(f"[gemini] {model} NG ({time.monotonic() - start:.1f}s): {type(e).__name__}")
+                break
+        if should_try_next_model(last_error):
+            continue
+        raise last_error
+    raise last_error
 
 
 def friendly_gemini_error(e: Exception) -> str:
     """画面に出すエラー文。混雑・上限は短い日本語に、それ以外は元の内容を出す"""
     msg = str(e)
     if is_temporary_gemini_error(e):
-        return "AIが混み合っています。少し待ってからもう一度お試しください。(自動で再試行しましたが応答がありませんでした)"
-    if getattr(e, "code", None) == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-        return "AIの利用回数の上限に達した可能性があります。しばらく待ってからもう一度お試しください。"
+        return ("AIが混み合っているか、応答が遅れています。複数のAIモデルで試しましたが応答がありませんでした。"
+                "少し待ってからもう一度お試しいただくか、「手入力・微調整」タブから登録してください。")
+    if _gemini_error_code(e) == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return ("AIの利用回数の上限に達した可能性があります。しばらく待ってからもう一度お試しいただくか、"
+                "「手入力・微調整」タブから登録してください。")
     return msg
 
 
@@ -722,7 +818,9 @@ def analyze_food_image(image: Image.Image, api_key: str):
             "description": "内訳や理由の短い補足コメント"
         }
         """
-        response = call_gemini_with_retry(client, [image, prompt])
+        response = call_gemini_with_retry(
+            client, [image, prompt], GEMINI_IMAGE_MODELS, GEMINI_IMAGE_TIMEOUT_SEC
+        )
 
         text = response.text.strip()
         if text.startswith("```json"):
@@ -754,7 +852,9 @@ def analyze_food_text(text_input: str, api_key: str):
             "carbs_g": 推定炭水化物のグラム数(数値のみ)
         }}
         """
-    response = call_gemini_with_retry(client, [prompt])
+    response = call_gemini_with_retry(
+        client, [prompt], GEMINI_TEXT_MODELS, GEMINI_TEXT_TIMEOUT_SEC
+    )
 
     text = response.text.strip()
     if text.startswith("```json"):
