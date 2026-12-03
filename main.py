@@ -1557,14 +1557,13 @@ def main():
                     st.session_state.cal_month += 1
                 st.rerun()
 
-        # 該当月の日付範囲の計算
-        month_start = f"{cal_y}-{cal_m:02d}-01"
-        next_m = cal_m + 1 if cal_m < 12 else 1
-        next_y = cal_y if cal_m < 12 else cal_y + 1
-        month_end = f"{next_y}-{next_m:02d}-01"
+        # カレンダーに表示される全日付(日曜始まり。前月末・翌月頭の日付も含む)
+        grid_weeks = calendar.Calendar(firstweekday=6).monthdatescalendar(cal_y, cal_m)
+        range_start = grid_weeks[0][0].strftime("%Y-%m-%d")
+        range_end = (grid_weeks[-1][-1] + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
-        # 当月の筋トレログと食事ログを取得(キャッシュ)
-        recorded_dates_list, food_cal_by_date = fetch_month_logs(user_id, month_start, month_end)
+        # 表示範囲の筋トレログと食事ログを取得(キャッシュ)。前月末・翌月頭の記録も表示するため当月外も含める
+        recorded_dates_list, food_cal_by_date = fetch_month_logs(user_id, range_start, range_end)
         recorded_dates = set(recorded_dates_list)
 
         # --------------------------------------------------
@@ -1651,10 +1650,18 @@ def main():
             .st-key-cal_area div[data-testid="stColumn"] [class*="_sun_"] button p::first-line { color: var(--cal-sun); }
             .st-key-cal_area div[data-testid="stColumn"] [class*="_sat_"] button p::first-line { color: var(--cal-sat); }
 
-            /* 前月・翌月の日付（薄く・押せない） */
-            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"] button { opacity: 1 !important; cursor: default; }
-            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"] button:hover { background: transparent !important; }
+            /* 前月・翌月の日付（薄く表示。記録がある日は少し濃くして、色分けや青い点も出す。押すとその日へ移動） */
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"] button { opacity: 1 !important; }
             .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"] button p::first-line { color: #d1d5db; }
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_un_"] button,
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_ov_"] button,
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_wk_"] button { opacity: 0.6 !important; }
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_un_"] button p::first-line,
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_ov_"] button p::first-line,
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_wk_"] button p::first-line { color: #6b7280; }
+            /* 当月外の日付が「今日」のときは、赤い丸の中の数字を白のままにする */
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_td_"] button p::first-line { color: #ffffff; }
+            .st-key-cal_area div[data-testid="stColumn"] [class*="_out_"][class*="_td_"] button { opacity: 1 !important; }
 
             /* 今日＝赤い丸 */
             .st-key-cal_area div[data-testid="stColumn"] [class*="_td_"] button::before {
@@ -1717,9 +1724,8 @@ def main():
                 unsafe_allow_html=True,
             )
 
-            # 日曜始まり（前月・翌月の日付も含めて週ごとに取得）
-            cal = calendar.Calendar(firstweekday=6)
-            for week in cal.monthdatescalendar(cal_y, cal_m):
+            # 日曜始まり（前月・翌月の日付も含めて週ごとに表示）
+            for week in grid_weeks:
                 w_cols = st.columns(7)
                 for idx, date_obj in enumerate(week):
                     date_str = date_obj.strftime("%Y-%m-%d")
@@ -1732,26 +1738,22 @@ def main():
                         flags.append("sat")
 
                     if is_out:
-                        # 前月・翌月の日付は薄く表示するだけ（押せない）
-                        flags.append("out")
-                        has_workout = False
-                        cal_total = None
-                    else:
-                        has_workout = date_str in recorded_dates
-                        cal_total = food_cal_by_date.get(date_str)
-                        if date_obj == now:
-                            flags.append("td")
-                        if has_workout:
-                            flags.append("wk")
-                        if cal_total is not None:
-                            flags.append("ov" if cal_total > target_cal else "un")
+                        flags.append("out")  # 前月・翌月の日付は薄く表示する(記録があれば同じように表示)
+                    has_workout = date_str in recorded_dates
+                    cal_total = food_cal_by_date.get(date_str)
+                    if date_obj == now:
+                        flags.append("td")
+                    if has_workout:
+                        flags.append("wk")
+                    if cal_total is not None:
+                        flags.append("ov" if cal_total > target_cal else "un")
 
                     # 1行目=日付 / 2行目=青い点の置き場（空行） / 3行目=摂取カロリー
                     kcal_line = f"{int(cal_total)}k" if cal_total is not None else NBSP
                     btn_label = f"{date_obj.day}\n{NBSP}\n{kcal_line}"
                     btn_key = f"cal_btn_{date_str}_{'_'.join(flags)}_"
 
-                    if w_cols[idx].button(btn_label, key=btn_key, use_container_width=True, disabled=is_out):
+                    if w_cols[idx].button(btn_label, key=btn_key, use_container_width=True):
                         st.session_state.target_date = date_obj
                         # 筋トレ記録があれば「筋トレ記録」画面へ、なければ「食事記録」画面へ直接ジャンプ
                         if has_workout:
