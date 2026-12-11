@@ -71,6 +71,7 @@ st.set_page_config(
 #  ・画面上部の空白(ヘッダー部分)をタップ → 一番上へスクロール
 #  ・文章入力欄(st.text_area)を、改行・入力に合わせて自動で広げる
 #  ・横に長い分析グラフを、最新(右端)の位置から表示する
+#  ・選択ボックス(運動強度など)を、文字を打てない「選ぶだけ」の状態にする
 # --------------------------------------------------
 import streamlit.components.v1 as components
 
@@ -139,10 +140,27 @@ if _helper_runs < 3:
                         setTimeout(function () { el.scrollLeft = el.scrollWidth; }, 400);
                     });
                 }
+                // ---------- 4) 選択ボックスは「選ぶだけ」にする(文字の入力・削除をできなくする) ----------
+                // 選択肢が少ない固定リストなので、パソコンで文字を打てる必要はない。
+                // スマホで選択ボックスを押したときにキーボードが出るのも防げる。
+                function lockSelectInputs() {
+                    document.querySelectorAll('[data-baseweb="select"] input').forEach(function (inp) {
+                        if (!inp.readOnly) {
+                            inp.readOnly = true;
+                            inp.setAttribute("inputmode", "none");
+                        }
+                    });
+                }
+                lockSelectInputs();
+
                 let chartTimer = null;
                 new MutationObserver(function () {
                     if (chartTimer) return;   // 変化のたびに実行せず、200msに1回までにする
-                    chartTimer = setTimeout(function () { chartTimer = null; scrollChartsToEnd(); }, 200);
+                    chartTimer = setTimeout(function () {
+                        chartTimer = null;
+                        scrollChartsToEnd();
+                        lockSelectInputs();
+                    }, 200);
                 }).observe(document.body, { childList: true, subtree: true });
             })();
         `;
@@ -468,6 +486,13 @@ st.markdown(
         overscroll-behavior-x: none !important;
         max-width: 100vw;
     }
+
+    /* 6. 選択ボックスは「選ぶだけ」。文字入力用のカーソルを出さず、押せる見た目にする */
+    [data-baseweb="select"] input {
+        caret-color: transparent !important;
+        cursor: pointer !important;
+    }
+    [data-baseweb="select"] > div { cursor: pointer !important; }
 
     /* 5. グラフは枠で囲み、横に長いときは枠の中だけ横スクロールさせる。
           縦方向はスクロールさせない(縦のスワイプは画面のスクロールにする) */
@@ -835,8 +860,8 @@ def analyze_food_image(image: Image.Image, api_key: str):
     except Exception as e:
         return None, friendly_gemini_error(e)
 
-# Gemini AIによるテキスト解析関数
-def analyze_food_text(text_input: str, api_key: str):
+# Gemini AIによるテキスト解析関数(本体。毎回AIに問い合わせる)
+def _analyze_food_text_uncached(text_input: str, api_key: str):
   try:
     client = get_gemini_client(api_key)
     prompt = f"""
@@ -867,7 +892,26 @@ def analyze_food_text(text_input: str, api_key: str):
     return json.loads(text.strip()), None
   except Exception as e:
     return None, friendly_gemini_error(e)
-  
+
+
+# 同じ文章なら、毎回AIに聞き直さず、前回と同じ結果を返す(AIの返事は毎回少しずれるため)。
+# 成功した結果だけを保存する(エラーは保存しない)。文章を書き換えれば、新しく推定される。
+@st.cache_data(ttl=7 * 24 * 3600, max_entries=500, show_spinner=False)
+def _analyze_food_text_cached(normalized_text: str, _api_key: str):
+    result, error = _analyze_food_text_uncached(normalized_text, _api_key)
+    if error:
+        raise RuntimeError(error)  # 例外は保存されない
+    return result
+
+
+def analyze_food_text(text_input: str, api_key: str):
+    normalized = " ".join(text_input.split())  # 空白・改行の違いは同じ文章として扱う
+    try:
+        return _analyze_food_text_cached(normalized, api_key), None
+    except Exception as e:
+        return None, str(e)
+
+
 # BMR / TDEE / 目標カロリー計算
 def calculate_nutrition_targets(
     gender, age, height, weight, steps, workout_burn, goal_phase
@@ -2051,14 +2095,34 @@ def main():
             p_cat = st.selectbox("追加先", ["朝食", "昼食", "夕食", "間食"], key="preset_cat")
 
             if custom_presets:
-                cols_p = st.columns(2)
-                for idx, item in enumerate(custom_presets):
-                    p_id = item["id"]
-                    p_name = item["name"]
-                    p_cal = float(item["calories"])
+                # 長い名前でも途中で「…」にならないよう、1行に1メニュー・名前は折り返して全部表示する
+                st.markdown(
+                    """
+                    <style>
+                    .st-key-preset_list button p {
+                        white-space: normal !important;
+                        overflow: visible !important;
+                        text-overflow: clip !important;
+                        text-align: left !important;
+                    }
+                    .st-key-preset_list button {
+                        justify-content: flex-start !important;
+                        height: auto !important;
+                        min-height: 2.5rem;
+                        padding-top: 0.45rem !important;
+                        padding-bottom: 0.45rem !important;
+                    }
+                    </style>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                with st.container(key="preset_list"):
+                    for item in custom_presets:
+                        p_id = item["id"]
+                        p_name = item["name"]
+                        p_cal = float(item["calories"])
 
-                    with cols_p[idx % 2]:
-                        col_btn, col_del = st.columns([4, 1])
+                        col_btn, col_del = st.columns([7, 1], vertical_alignment="center")
                         with col_btn:
                             if st.button(f"+ {p_name} ({int(p_cal)}kcal)", key=f"preset_btn_{p_id}", use_container_width=True):
                                 add_food_item(p_cat, p_name, p_cal, "manual", parse_pfc(item))
@@ -2419,7 +2483,13 @@ def main():
         for r in st.session_state.workout_data_cache:
             today_by_ex.setdefault(r["exercise"], []).append(r)
 
-        INITIAL_SET_COUNT = 3  # 種目を開いたときに最初から用意する空欄セットの数
+        INITIAL_SET_COUNT = 3  # 種目を開いたときに最初から用意する空欄セットの数(標準)
+        # 種目ごとに変えたいときはここに追加する(種目名は一覧に表示される名前と完全に同じにする)
+        INITIAL_SETS_BY_EXERCISE = {
+            "ケーブルプッシュダウン": 6,
+            "ベンチプレス": 4,
+            "スクワット": 4,
+        }
 
         def filled_count(rows):
             # 回数が入っていれば入力済み。重さが空欄(自重種目)でもチェックを付ける
@@ -2459,7 +2529,8 @@ def main():
 
             if not today_rows:
                 rows_to_insert = [
-                    new_set_row(ex_part, selected_ex) for _ in range(INITIAL_SET_COUNT)
+                    new_set_row(ex_part, selected_ex)
+                    for _ in range(INITIAL_SETS_BY_EXERCISE.get(selected_ex, INITIAL_SET_COUNT))
                 ]
                 last_key = (selected_ex, w_date_str)
                 last_cache = st.session_state.setdefault("last_sess_cache", {})
